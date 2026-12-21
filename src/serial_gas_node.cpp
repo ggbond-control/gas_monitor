@@ -115,6 +115,9 @@ public:
         start_srv_ = create_service<std_srvs::srv::Trigger>("/monitor/gas/start", std::bind(&SerialGasNode::on_start, this, std::placeholders::_1, std::placeholders::_2));
         stop_srv_ = create_service<std_srvs::srv::Trigger>("/monitor/gas/stop", std::bind(&SerialGasNode::on_stop, this, std::placeholders::_1, std::placeholders::_2));
         test_alarm_srv_ = create_service<std_srvs::srv::Trigger>("/monitor/gas/test_alarm", std::bind(&SerialGasNode::on_test_alarm, this, std::placeholders::_1, std::placeholders::_2));
+        task_threshold_srv_ = create_service<rcl_interfaces::srv::SetParameters>(
+            "/monitor/gas/set_task_thresholds", std::bind(&SerialGasNode::set_task_thresholds, this,
+            std::placeholders::_1, std::placeholders::_2));
         set_parameters_srv_ = create_service<rcl_interfaces::srv::SetParameters>("/monitor/gas/set_parameters", std::bind(&SerialGasNode::on_set_parameters, this, std::placeholders::_1, std::placeholders::_2));
 
         publish_status(default_readings(), diagnostic_msgs::msg::DiagnosticStatus::STALE, "气体传感器未启动");
@@ -225,6 +228,10 @@ private:
             return;
         }
 
+        {
+            std::lock_guard<std::mutex> lock(status_mutex_);
+            last_readings_ = probe_readings;
+        }
         monitoring_active_ = true;
         last_status_codes_.clear();
         last_alarm_times_.clear();
@@ -239,6 +246,10 @@ private:
     {
         {
             std::lock_guard<std::mutex> lock(thread_mutex_);
+            {
+                std::lock_guard<std::mutex> config_lock(config_mutex_);
+                task_thresholds_.clear();
+            }
             if (!monitoring_active_)
             {
                 bool pump_ok = true;
@@ -299,6 +310,43 @@ private:
 
         response->success = true;
         response->message = "已触发气体传感器测试报警";
+    }
+
+    void set_task_thresholds(const rcl_interfaces::srv::SetParameters::Request::SharedPtr request,
+                             rcl_interfaces::srv::SetParameters::Response::SharedPtr response)
+    {
+        std::lock_guard<std::mutex> monitoring_lock(thread_mutex_);
+        std::lock_guard<std::mutex> lock(config_mutex_);
+        std::lock_guard<std::mutex> status_lock(status_mutex_);
+        std::map<int, AlarmThreshold> thresholds;
+        rcl_interfaces::msg::SetParametersResult result;
+        for (const auto &parameter : request->parameters)
+        {
+            const auto separator = parameter.name.find(':');
+            const auto metric_separator = parameter.name.rfind(':');
+            const auto reading = std::find_if(last_readings_.begin(), last_readings_.end(),
+                [&](const GasSensorReading &sample) {
+                    return sample.valid && separator != std::string::npos && separator != metric_separator &&
+                           std::to_string(sample.id) == parameter.name.substr(0, separator) &&
+                           sample.unit == parameter.name.substr(separator + 1, metric_separator - separator - 1) &&
+                           (parameter.name.substr(metric_separator + 1) == "concentration" ||
+                            (parameter.name.substr(metric_separator + 1) == "co_concentration" && sample.gas == "CO"));
+                });
+            const auto &values = parameter.value.double_array_value;
+            if (!monitoring_active_ || reading == last_readings_.end() ||
+                parameter.value.type != rcl_interfaces::msg::ParameterType::PARAMETER_DOUBLE_ARRAY ||
+                values.size() != 2 || !std::isfinite(values[0]) || !std::isfinite(values[1]) ||
+                values[0] < 0 || values[0] >= values[1] ||
+                !thresholds.emplace(reading->id, AlarmThreshold{values[0], values[1]}).second)
+            {
+                result.reason = "Invalid task thresholds for gas station " + parameter.name;
+                response->results.assign(request->parameters.size(), result);
+                return;
+            }
+        }
+        task_thresholds_ = std::move(thresholds);
+        result.successful = true;
+        response->results.assign(request->parameters.size(), result);
     }
 
     void on_set_parameters(const std::shared_ptr<rcl_interfaces::srv::SetParameters::Request> request,
@@ -812,13 +860,18 @@ private:
 
     void apply_config_threshold_override(GasSensorReading &reading) const
     {
-        if (!use_config_alarm_thresholds_)
+        const auto task = task_thresholds_.find(reading.id);
+        const auto configured = threshold_overrides_.find(reading.id);
+        if (task == task_thresholds_.end() &&
+            (!use_config_alarm_thresholds_ || configured == threshold_overrides_.end()))
             return;
-        const auto it = threshold_overrides_.find(reading.id);
-        if (it == threshold_overrides_.end())
+        const auto &threshold = task != task_thresholds_.end() ? task->second : configured->second;
+        // A task threshold must not mask a probe fault.
+        if (task != task_thresholds_.end() &&
+            reading.status_code != 1 && reading.status_code != 5 && reading.status_code != 6)
             return;
-        reading.low_alarm = it->second.low;
-        reading.high_alarm = it->second.high;
+        reading.low_alarm = threshold.low;
+        reading.high_alarm = threshold.high;
         if (reading.high_alarm >= 0.0 && reading.concentration >= reading.high_alarm)
             reading.status_code = 6;
         else if (reading.low_alarm >= 0.0 && reading.concentration >= reading.low_alarm)
@@ -1250,6 +1303,7 @@ private:
     std::string pump_relay_socket_path_{gas_monitor::kDefaultPumpSocketPath};
     std::vector<int> slave_ids_;
     std::map<int, AlarmThreshold> threshold_overrides_;
+    std::map<int, AlarmThreshold> task_thresholds_;
     std::map<int, int> gas_type_overrides_;
     std::vector<int> alarm_threshold_slave_ids_;
     std::vector<double> low_alarm_overrides_;
@@ -1276,6 +1330,7 @@ private:
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr stop_srv_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr test_alarm_srv_;
     rclcpp::Service<rcl_interfaces::srv::SetParameters>::SharedPtr set_parameters_srv_;
+    rclcpp::Service<rcl_interfaces::srv::SetParameters>::SharedPtr task_threshold_srv_;
 
     const std::map<int, std::string> gas_type_map_ = {{0, "NULL"}, {1, "AR"}, {2, "ASH3"}, {3, "B2H6"}, {4, "BR2"}, {5, "CO"}, {6, "CO2"}, {7, "COCL2"}, {8, "CH2O"}, {9, "CH2O2"}, {10, "CH3BR"}, {11, "CH4"}, {12, "CH4O"}, {13, "CH4S"}, {14, "CH5N"}, {15, "CH6O"}, {16, "CIC"}, {17, "CL2"}, {18, "CLO2"}, {19, "C2CL4"}, {20, "C2HCL3"}, {21, "C2H2"}, {22, "C2H3CL"}, {23, "C2H"}, {24, "C2H4O"}, {25, "C2H6O"}, {26, "C3H3N"}, {27, "C3H6O"}, {28, "C3H8"}, {29, "C3H8O"}, {30, "C4H8O2"}, {31, "C4H8S"}, {32, "C4H10"}, {33, "C4H10O"}, {34, "C5H12"}, {35, "C6H6"}, {36, "C6H6S"}, {37, "C6H12"}, {38, "C6H14"}, {39, "C7H8"}, {40, "C7H16"}, {41, "C8H8"}, {42, "C8H10"}, {43, "C8H18"}, {44, "CS2"}, {45, "EX"}, {46, "ETO"}, {47, "F2"}, {48, "FX"}, {49, "GEH4"}, {50, "H2"}, {51, "H2O2"}, {52, "H2S"}, {53, "HCL"}, {54, "HCN"}, {55, "HBR"}, {56, "HE"}, {57, "HF"}, {58, "I2"}, {59, "NO"}, {60, "NO2"}, {61, "NOX"}, {62, "NF3"}, {63, "NH3"}, {64, "N2"}, {65, "N2O"}, {66, "N2H4"}, {67, "O2"}, {68, "O3"}, {69, "PH3"}, {70, "PID"}, {71, "P2O5"}, {72, "SO2"}, {73, "SO2F2"}, {74, "SIH4"}, {75, "SIF4"}, {76, "SF6"}, {77, "THT"}, {78, "TVOC"}, {79, "VOC"}, {80, "VOCS"}, {81, "SO3"}, {82, "NMHC"}, {83, "温度"}, {84, "湿度"}, {85, "风速"}, {86, "风向"}, {87, "降雨量"}, {88, "噪音"}};
     const std::map<int, std::string> sensor_status_map_ = {{0, "预热"}, {1, "正常"}, {2, "数据错误"}, {3, "传感器故障"}, {4, "预警"}, {5, "低报"}, {6, "高报"}, {7, "访问故障"}, {8, "超量程"}, {9, "需要标定"}, {10, "超时"}, {11, "STEL报警"}, {12, "TWA报警"}, {13, "保留"}, {14, "保留"}, {15, "通信故障"}};
